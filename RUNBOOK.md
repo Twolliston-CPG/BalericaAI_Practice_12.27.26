@@ -1,7 +1,7 @@
 # Runbook: app1 AWS infrastructure
 
 Covers the root Terraform configuration only, not `class5/`, `iac/`, `mcp/` or `yaml/`.
-Written 2026-12-27. Build steps are reconstructed from git history and the `.tf` files.
+Written 2026-12-27, updated 2026-12-28. Build steps are reconstructed from git history and the `.tf` files.
 
 ## At a glance
 
@@ -33,16 +33,46 @@ Written 2026-12-27. Build steps are reconstructed from git history and the `.tf`
 | 7 | Key pair | `7-keypair.tf` | EC2 key pair `MyLinuxBox` | `8002971` |
 | 8 | Launch template | `8-launchtemplate.tf` | `t2.micro` with an Apache web page set up by user data | `8002971` |
 | 9 | Target group | `9-TargetGroup.tf` | `app1-target-group`: HTTP 80, instance targets, health check on `/` | `840150f` |
-| 10 | Load balancer | `10-LoadBalancer.tf` | Public ALB `app1-load-balancer` in the 3 public subnets; HTTP 80 and HTTPS 443 listeners forwarding to the target group; output `lb_dns_name` | not committed |
+| 10 | Load balancer | `10-LoadBalancer.tf` | Public ALB `app1-load-balancer` in the 3 public subnets, **no listeners**; output `lb_dns_name` | `a4f09bc`, `2a4c792` |
 
 Step 8 creates a launch template only, and the target group has no instances registered. **No EC2 instance or auto scaling group is created by the root configuration**, so the load balancer has nothing to send traffic to. The auto scaling group file is still in `class5/`.
 
-**Before deploying step 10:**
+Last CI apply: `2a4c792` on 2026-12-28, successful, 1 resource added (the load balancer). DNS name: `app1-load-balancer-221864024.eu-west-1.elb.amazonaws.com`.
 
-- An issued ACM certificate for `balerica-aisecops.com` must exist in `eu-west-1`. None was found there on 2026-12-27, so `terraform plan` is expected to fail until one is issued.
-- `app1-sg02-LB01` allows port 80 only. Add a 443 ingress rule in `6-SG01-All.tf`, or HTTPS connections will not reach the load balancer.
+## Step 10: blocks deleted from the original
 
-Last CI apply: `840150f`, successful, 1 resource added (the target group).
+`10-LoadBalancer.tf` started as [`class5/9-LoadBalancer.tf`](https://github.com/BalericaAI/tf_demo/blob/main/class5/9-LoadBalancer.tf). Three blocks were deleted in `2a4c792`. The `aws_lb` resource and the `lb_dns_name` output remain; the only other differences are formatting.
+
+| Deleted block | What it did |
+|---|---|
+| `resource "aws_lb_listener" "http"` | Listened on HTTP 80 and forwarded to `app1_tg` |
+| `data "aws_acm_certificate" "cert"` | Looked up the newest issued certificate for `balerica-aisecops.com` |
+| `resource "aws_lb_listener" "https"` | Listened on HTTPS 443 with that certificate (policy `ELBSecurityPolicy-2016-08`) and forwarded to `app1_tg` |
+
+**Why:** the CI plan for `a4f09bc` failed with `No certificate for domain "balerica-aisecops.com" found in this region`.
+
+**Effect:** the load balancer exists but accepts no HTTP or HTTPS connections, and nothing links it to the target group. The HTTP listener did not need the certificate, so it can be restored on its own.
+
+**To restore HTTP**, add this to `10-LoadBalancer.tf`:
+
+```hcl
+resource "aws_lb_listener" "http" {
+  load_balancer_arn = aws_lb.app1_alb.arn
+  port              = 80
+  protocol          = "HTTP"
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.app1_tg.arn
+  }
+}
+```
+
+**To restore HTTPS:**
+
+1. Get a certificate for `balerica-aisecops.com` with status Issued in `eu-west-1`.
+2. Add a 443 ingress rule to `app1-sg02-LB01` in `6-SG01-All.tf` (it allows port 80 only).
+3. Copy the `data` block and the `https` listener back from the original.
 
 ## Past fix: missing public key in CI
 
@@ -140,9 +170,10 @@ GitHub > Actions > **Terraform Destroy** > Run workflow > type `DESTROY`. This d
 |---|---|
 | `Missing required provider` | Run `terraform init` |
 | `no file exists at .../MyLinuxBox.pub` | Confirm `keys/MyLinuxBox.pub` is committed and `7-keypair.tf` uses `path.module` |
-| No matching ACM certificate found, on plan | Request or import a certificate for `balerica-aisecops.com` in `eu-west-1` and wait for status Issued |
-| HTTPS times out | Allow 443 in `app1-sg02-LB01` |
-| HTTP returns 503 | The target group has no registered instances |
+| `No certificate for domain ... found in this region`, on plan | Request or import a certificate for `balerica-aisecops.com` in `eu-west-1` and wait for status Issued |
+| Load balancer URL does not connect | No listeners are defined; see [Step 10](#step-10-blocks-deleted-from-the-original) |
+| HTTPS times out, after restoring the listener | Allow 443 in `app1-sg02-LB01` |
+| HTTP returns 503, after restoring the listener | The target group has no registered instances |
 | `InvalidKeyPair.Duplicate` on apply | A `MyLinuxBox` key pair already exists in `eu-west-1`; import or rename |
 
 ## Open items
