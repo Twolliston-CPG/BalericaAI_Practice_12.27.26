@@ -1,7 +1,7 @@
 # Runbook: app1 AWS infrastructure
 
 Covers the root Terraform configuration only, not `class5/`, `iac/`, `mcp/` or `yaml/`.
-Written 2026-12-27. Steps 1-8 are reconstructed from git history and the `.tf` files. Step 9 records the key pair fix.
+Written 2026-12-27. Build steps are reconstructed from git history and the `.tf` files.
 
 ## At a glance
 
@@ -32,10 +32,19 @@ Written 2026-12-27. Steps 1-8 are reconstructed from git history and the `.tf` f
 | 6 | Security groups | `6-SG01-All.tf` | `app1-sg01-servers` (80, 22, 3389) and `app1-sg02-LB01` (80) | `b08a42d` |
 | 7 | Key pair | `7-keypair.tf` | EC2 key pair `MyLinuxBox` | `8002971` |
 | 8 | Launch template | `8-launchtemplate.tf` | `t2.micro` with an Apache web page set up by user data | `8002971` |
+| 9 | Target group | `9-TargetGroup.tf` | `app1-target-group`: HTTP 80, instance targets, health check on `/` | `840150f` |
+| 10 | Load balancer | `10-LoadBalancer.tf` | Public ALB `app1-load-balancer` in the 3 public subnets; HTTP 80 and HTTPS 443 listeners forwarding to the target group; output `lb_dns_name` | not committed |
 
-Step 8 creates a launch template only. **No EC2 instance, auto scaling group or load balancer is created by the root configuration.**
+Step 8 creates a launch template only, and the target group has no instances registered. **No EC2 instance or auto scaling group is created by the root configuration**, so the load balancer has nothing to send traffic to. The auto scaling group file is still in `class5/`.
 
-## Step 9: fix the missing public key in CI
+**Before deploying step 10:**
+
+- An issued ACM certificate for `balerica-aisecops.com` must exist in `eu-west-1`. None was found there on 2026-12-27, so `terraform plan` is expected to fail until one is issued.
+- `app1-sg02-LB01` allows port 80 only. Add a 443 ingress rule in `6-SG01-All.tf`, or HTTPS connections will not reach the load balancer.
+
+Last CI apply: `840150f`, successful, 1 resource added (the target group).
+
+## Past fix: missing public key in CI
 
 **Symptom:** `terraform validate` failed in GitHub Actions:
 
@@ -45,7 +54,7 @@ Invalid value for "path" parameter: no file exists at "/home/runner/.ssh/MyLinux
 
 **Cause:** `7-keypair.tf` read the key from `~/.ssh`, which does not have that file on the runner (or on the Mac at the time).
 
-**Fix:**
+**Fix** (committed in `b54833c`, applied successfully by CI):
 
 Run these from the repo root. Use the bash commands on macOS or Linux, and the PowerShell commands on Windows.
 
@@ -113,13 +122,13 @@ terraform plan
 Then commit on a branch:
 
 ```bash
-git switch -c fix/keypair-public-key
-git add 7-keypair.tf keys/MyLinuxBox.pub RUNBOOK.md
-git commit -m "Read EC2 public key from the repo and add runbook"
-git push -u origin fix/keypair-public-key
+git switch -c <branch-name>
+git add <changed files>
+git commit -m "<what changed>"
+git push -u origin <branch-name>
 ```
 
-> **Warning:** merging or pushing to `main` runs plan **and apply** with no approval step in the workflow file. Changes to Markdown files alone do not trigger it.
+> **Warning:** merging or pushing to `main` runs plan **and apply** with no approval step in the workflow file. Pushes that change only Markdown files or `docs.yml` do not trigger it.
 
 ## Teardown
 
@@ -131,11 +140,14 @@ GitHub > Actions > **Terraform Destroy** > Run workflow > type `DESTROY`. This d
 |---|---|
 | `Missing required provider` | Run `terraform init` |
 | `no file exists at .../MyLinuxBox.pub` | Confirm `keys/MyLinuxBox.pub` is committed and `7-keypair.tf` uses `path.module` |
+| No matching ACM certificate found, on plan | Request or import a certificate for `balerica-aisecops.com` in `eu-west-1` and wait for status Issued |
+| HTTPS times out | Allow 443 in `app1-sg02-LB01` |
+| HTTP returns 503 | The target group has no registered instances |
 | `InvalidKeyPair.Duplicate` on apply | A `MyLinuxBox` key pair already exists in `eu-west-1`; import or rename |
 
 ## Open items
 
 - SSH (22) and RDP (3389) are open to `0.0.0.0/0` in `app1-sg01-servers`.
-- The NAT gateway and Elastic IP cost money while they exist.
+- The NAT gateway, Elastic IP and load balancer cost money while they exist.
 - The workflows use `terraform_version: latest` with the old AWS 3.x provider, so a new Terraform release can change behavior. Consider pinning.
 - `mcp/ca.key`, `mcp/server.key` and `yaml/gcp-key.json` are tracked by git. If they are real credentials, rotate them.
