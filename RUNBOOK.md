@@ -33,34 +33,39 @@ Written 2026-12-27, updated 2026-12-28. Build steps are reconstructed from git h
 | 7 | Key pair | `7-keypair.tf` | EC2 key pair `MyLinuxBox` | `8002971` |
 | 8 | Launch template | `8-launchtemplate.tf` | `t2.micro` with an Apache web page set up by user data | `8002971` |
 | 9 | Target group | `9-TargetGroup.tf` | `app1-target-group`: HTTP 80, instance targets, health check on `/` | `840150f` |
-| 10 | Load balancer | `10-LoadBalancer.tf` | Public ALB `app1-load-balancer` in the 3 public subnets, **no listeners**; output `lb_dns_name` | `a4f09bc`, `2a4c792` |
+| 10 | Load balancer | `10-LoadBalancer.tf` | Public ALB `app1-load-balancer` in the 3 public subnets; HTTP 80 listener forwarding to `app1_tg`; output `lb_dns_name` | `a4f09bc`, `2a4c792`, `2cb9890` |
 | 11 | Auto scaling group | `11-AutoScalingGroup.tf` | ASG across the 3 private subnets (min 3, desired 6, max 15), registered with `app1_tg`; CPU target tracking at 75% | `776976f` (as `10-AutoScalingGroup.tf`) |
+| 12 | WAF | `12-WAF.tf` | **Empty file, no resources yet** | `a3ca9c1` |
 
-Instances come from the auto scaling group (step 11), which uses the launch template from step 8. The load balancer still has **no listeners**, so the web page cannot be reached through it.
+Instances come from the auto scaling group (step 11), which uses the launch template from step 8. The load balancer serves the web page over HTTP only.
 
-Last CI apply: `776976f` on 2026-12-28, successful, 3 resources added (group, scaling policy, target group attachment). DNS name: `app1-load-balancer-221864024.eu-west-1.elb.amazonaws.com`.
+Last CI apply: `2cb9890` on 2026-12-28, successful, 1 added (HTTP listener), 1 changed (desired capacity 3 to 6). DNS name: `app1-load-balancer-221864024.eu-west-1.elb.amazonaws.com`.
 
-## Step 10: blocks deleted from the original
+## Step 10: certificate blocks to delete
 
-`10-LoadBalancer.tf` started as [`class5/9-LoadBalancer.tf`](https://github.com/BalericaAI/tf_demo/blob/main/class5/9-LoadBalancer.tf). Three blocks were deleted in `2a4c792`. The `aws_lb` resource and the `lb_dns_name` output remain; the only other differences are formatting.
+`10-LoadBalancer.tf` started as [`class5/9-LoadBalancer.tf`](https://github.com/BalericaAI/tf_demo/blob/main/class5/9-LoadBalancer.tf). Without an issued certificate, delete exactly these two blocks from the original. Line numbers refer to the original file.
 
-| Deleted block | What it did |
-|---|---|
-| `resource "aws_lb_listener" "http"` | Listened on HTTP 80 and forwarded to `app1_tg` |
-| `data "aws_acm_certificate" "cert"` | Looked up the newest issued certificate for `balerica-aisecops.com` |
-| `resource "aws_lb_listener" "https"` | Listened on HTTPS 443 with that certificate (policy `ELBSecurityPolicy-2016-08`) and forwarded to `app1_tg` |
-
-**Why:** the CI plan for `a4f09bc` failed with `No certificate for domain "balerica-aisecops.com" found in this region`.
-
-**Effect:** the load balancer exists but accepts no HTTP or HTTPS connections, and nothing links it to the target group. The HTTP listener did not need the certificate, so it can be restored on its own.
-
-**To restore HTTP**, add this to `10-LoadBalancer.tf`:
+**Delete block 1: lines 33-37**
 
 ```hcl
-resource "aws_lb_listener" "http" {
+data "aws_acm_certificate" "cert" {
+  domain   = "balerica-aisecops.com"
+  statuses = ["ISSUED"]
+  most_recent = true
+}
+```
+
+**Delete block 2: lines 40-53**
+
+```hcl
+resource "aws_lb_listener" "https" {
   load_balancer_arn = aws_lb.app1_alb.arn
-  port              = 80
-  protocol          = "HTTP"
+  port              = 443
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-2016-08"  # or whichever policy suits your requirements
+  certificate_arn   = data.aws_acm_certificate.cert.arn
+
+
 
   default_action {
     type             = "forward"
@@ -69,11 +74,17 @@ resource "aws_lb_listener" "http" {
 }
 ```
 
-**To restore HTTPS:**
+Without block 1 the plan fails with `No certificate for domain "balerica-aisecops.com" found in this region`. Block 2 has to go too, because it refers to block 1.
+
+Keep everything else, including `aws_lb_listener "http"` (lines 22-31): it needs no certificate, and without it the URL does not connect.
+
+**To restore HTTPS later:**
 
 1. Get a certificate for `balerica-aisecops.com` with status Issued in `eu-west-1`.
 2. Add a 443 ingress rule to `app1-sg02-LB01` in `6-SG01-All.tf` (it allows port 80 only).
-3. Copy the `data` block and the `https` listener back from the original.
+3. Add the two blocks above back to `10-LoadBalancer.tf`.
+
+**Test HTTP:** open `http://` followed by the `lb_dns_name` output (`terraform output lb_dns_name`, or the end of the Terraform Apply step in GitHub Actions).
 
 ## Step 11: auto scaling group
 
@@ -98,7 +109,7 @@ aws elbv2 describe-target-health --region eu-west-1 --target-group-arn "$(aws el
   --region eu-west-1 --names app1-target-group --query 'TargetGroups[0].TargetGroupArn' --output text)"
 ```
 
-On 2026-12-28, after the apply, all 6 instances were `InService` and `Healthy` in the group. The target group reported them `unused` (`Target.NotInUse`), which is expected until a listener forwards to it.
+On 2026-12-28, after the `2cb9890` apply, all 6 targets were `healthy` and the load balancer URL returned HTTP 200.
 
 **Things to know:**
 
@@ -106,6 +117,16 @@ On 2026-12-28, after the apply, all 6 instances were `InService` and `Healthy` i
 - The lifecycle hooks do not protect instances from scale-in, despite the comments in the file. They pause launch or termination until the timeout, since nothing here completes them earlier. `initial_lifecycle_hook` only takes effect when the group is created.
 - The target group is attached twice: `target_group_arns` on the group and `aws_autoscaling_attachment`. The AWS provider docs say to use only one. Keep `target_group_arns` and remove the attachment resource, then check the plan and target health, as removing it may detach the group until the next apply.
 - A new launch template version does not replace running instances. Only instances launched afterwards use it.
+
+## Step 12: WAF (not built yet)
+
+`12-WAF.tf` was added in `a3ca9c1` (moved from `class5/13-WAF.tf`). It contains only a newline, so no web ACL exists from this configuration and the load balancer has no WAF protection.
+
+When the file is filled in:
+
+- A web ACL for an ALB uses `scope = "REGIONAL"` and must be in the same region as the load balancer (`eu-west-1`).
+- It protects nothing until an `aws_wafv2_web_acl_association` links it to `aws_lb.app1_alb.arn`.
+- Test it with web requests to the load balancer URL ([Step 10](#step-10-certificate-blocks-to-delete)).
 
 ## Past fix: missing public key in CI
 
@@ -204,13 +225,14 @@ GitHub > Actions > **Terraform Destroy** > Run workflow > type `DESTROY`. This d
 | `Missing required provider` | Run `terraform init` |
 | `no file exists at .../MyLinuxBox.pub` | Confirm `keys/MyLinuxBox.pub` is committed and `7-keypair.tf` uses `path.module` |
 | `No certificate for domain ... found in this region`, on plan | Request or import a certificate for `balerica-aisecops.com` in `eu-west-1` and wait for status Issued |
-| Load balancer URL does not connect | No listeners are defined; see [Step 10](#step-10-blocks-deleted-from-the-original) |
-| HTTPS times out, after restoring the listener | Allow 443 in `app1-sg02-LB01` |
-| HTTP returns 503, after restoring the listener | No healthy targets; check target health ([Step 11](#step-11-auto-scaling-group)) and that user data started `httpd` |
+| Load balancer URL does not connect | Use `http://`, and confirm `aws_lb_listener.http` is in `10-LoadBalancer.tf` |
+| HTTPS times out, after restoring the HTTPS listener | Allow 443 in `app1-sg02-LB01` |
+| HTTP returns 503 | No healthy targets; check target health ([Step 11](#step-11-auto-scaling-group)) and that user data started `httpd` |
 | `InvalidKeyPair.Duplicate` on apply | A `MyLinuxBox` key pair already exists in `eu-west-1`; import or rename |
 
 ## Open items
 
+- `12-WAF.tf` is empty; the WAF still has to be written ([Step 12](#step-12-waf-not-built-yet)).
 - SSH (22) and RDP (3389) are open to `0.0.0.0/0` in `app1-sg01-servers`.
 - The NAT gateway, Elastic IP, load balancer and EC2 instances (3 to 15) cost money while they exist.
 - The workflows use `terraform_version: latest` with the old AWS 3.x provider, so a new Terraform release can change behavior. Consider pinning.
