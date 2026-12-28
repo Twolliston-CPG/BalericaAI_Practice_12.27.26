@@ -3,6 +3,6 @@
 resource "aws_key_pair" "my_linux_box" {
   key_name = "MyLinuxBox"
   # file() reads a file's contents as a string: https://developer.hashicorp.com/terraform/language/functions/file
-  # pathexpand() replaces ~ with your home directory: https://developer.hashicorp.com/terraform/language/functions/pathexpand
-  public_key = file(pathexpand("~/.ssh/MyLinuxBox.pub"))
+  # path.module is the folder holding this file, so the key is found on any machine, including CI runners.
+  public_key = file("${path.module}/keys/MyLinuxBox.pub")
 }
