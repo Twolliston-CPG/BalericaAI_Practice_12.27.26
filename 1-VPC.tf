@@ -7,5 +7,6 @@ resource "aws_vpc" "app1" {
     Service = "application1"
     Owner = "Chewbacca"
     Planet = "Mustafar"
+    ManagedBy = "Terraform"
   }
 }
