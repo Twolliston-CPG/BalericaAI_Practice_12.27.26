@@ -47,26 +47,53 @@ Invalid value for "path" parameter: no file exists at "/home/runner/.ssh/MyLinux
 
 **Fix:**
 
-1. Generate a key pair:
+Run these from the repo root. Use the bash commands on macOS or Linux, and the PowerShell commands on Windows.
+
+> If `keys/MyLinuxBox.pub` is already in the repo, a new key replaces it. Only do steps 1-3 if you mean to change the key.
+
+1. Generate a key pair.
+
+   macOS / Linux (bash):
    ```bash
+   mkdir -p ~/.ssh
    ssh-keygen -t ed25519 -f ~/.ssh/MyLinuxBox -C MyLinuxBox
    ```
-2. Set or change the passphrase:
+   Windows (PowerShell):
+   ```powershell
+   New-Item -ItemType Directory -Force "$HOME\.ssh"
+   ssh-keygen -t ed25519 -f "$HOME\.ssh\MyLinuxBox" -C MyLinuxBox
+   ```
+2. Set or change the passphrase.
+
+   macOS / Linux (bash):
    ```bash
    ssh-keygen -p -f ~/.ssh/MyLinuxBox
    ```
-3. Copy the **public** key into the repo:
+   Windows (PowerShell):
+   ```powershell
+   ssh-keygen -p -f "$HOME\.ssh\MyLinuxBox"
+   ```
+3. Copy the **public** key into the repo.
+
+   macOS / Linux (bash):
    ```bash
    mkdir -p keys
    cp ~/.ssh/MyLinuxBox.pub keys/MyLinuxBox.pub
    ```
-4. In `7-keypair.tf`, use:
+   Windows (PowerShell):
+   ```powershell
+   New-Item -ItemType Directory -Force keys
+   Copy-Item "$HOME\.ssh\MyLinuxBox.pub" keys\MyLinuxBox.pub
+   ```
+4. In `7-keypair.tf`, use (same on every OS):
    ```hcl
    public_key = file("${path.module}/keys/MyLinuxBox.pub")
    ```
-5. Validate. This passed on a scratch copy of the files.
-
-**Status when written:** the change was not yet committed.
+5. Validate (same commands in bash and PowerShell):
+   ```bash
+   terraform init
+   terraform validate
+   ```
 
 Never commit the private key `~/.ssh/MyLinuxBox`.
 
