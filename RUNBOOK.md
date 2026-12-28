@@ -34,10 +34,11 @@ Written 2026-12-27, updated 2026-12-28. Build steps are reconstructed from git h
 | 8 | Launch template | `8-launchtemplate.tf` | `t2.micro` with an Apache web page set up by user data | `8002971` |
 | 9 | Target group | `9-TargetGroup.tf` | `app1-target-group`: HTTP 80, instance targets, health check on `/` | `840150f` |
 | 10 | Load balancer | `10-LoadBalancer.tf` | Public ALB `app1-load-balancer` in the 3 public subnets, **no listeners**; output `lb_dns_name` | `a4f09bc`, `2a4c792` |
+| 11 | Auto scaling group | `11-AutoScalingGroup.tf` | ASG across the 3 private subnets (min 3, desired 6, max 15), registered with `app1_tg`; CPU target tracking at 75% | `776976f` (as `10-AutoScalingGroup.tf`) |
 
-Step 8 creates a launch template only, and the target group has no instances registered. **No EC2 instance or auto scaling group is created by the root configuration**, so the load balancer has nothing to send traffic to. The auto scaling group file is still in `class5/`.
+Instances come from the auto scaling group (step 11), which uses the launch template from step 8. The load balancer still has **no listeners**, so the web page cannot be reached through it.
 
-Last CI apply: `2a4c792` on 2026-12-28, successful, 1 resource added (the load balancer). DNS name: `app1-load-balancer-221864024.eu-west-1.elb.amazonaws.com`.
+Last CI apply: `776976f` on 2026-12-28, successful, 3 resources added (group, scaling policy, target group attachment). DNS name: `app1-load-balancer-221864024.eu-west-1.elb.amazonaws.com`.
 
 ## Step 10: blocks deleted from the original
 
@@ -73,6 +74,38 @@ resource "aws_lb_listener" "http" {
 1. Get a certificate for `balerica-aisecops.com` with status Issued in `eu-west-1`.
 2. Add a 443 ingress rule to `app1-sg02-LB01` in `6-SG01-All.tf` (it allows port 80 only).
 3. Copy the `data` block and the `https` listener back from the original.
+
+## Step 11: auto scaling group
+
+| Setting | Value |
+|---|---|
+| Name | prefix `app1-auto-scaling-group-` |
+| Capacity | min 3, desired 6, max 15 |
+| Subnets | the 3 private subnets; outbound traffic (including `yum`) goes through the NAT gateway |
+| Launch template | `app1_LT`, version `$Latest` |
+| Health check | `ELB`, 300 second grace period |
+| Lifecycle hooks | launch: 60 seconds; terminate: 300 seconds; both default to `CONTINUE` |
+| Scaling policy | `app1-cpu-target`: average CPU 75%, 120 second instance warmup |
+| Instance tags | `Name=app1-instance`, `Environment=Production` |
+
+**Check it after an apply:**
+
+```bash
+aws autoscaling describe-auto-scaling-groups --region eu-west-1 \
+  --query 'AutoScalingGroups[].{name:AutoScalingGroupName,desired:DesiredCapacity,instances:Instances[].[InstanceId,LifecycleState,HealthStatus]}'
+
+aws elbv2 describe-target-health --region eu-west-1 --target-group-arn "$(aws elbv2 describe-target-groups \
+  --region eu-west-1 --names app1-target-group --query 'TargetGroups[0].TargetGroupArn' --output text)"
+```
+
+On 2026-12-28, after the apply, all 6 instances were `InService` and `Healthy` in the group. The target group reported them `unused` (`Target.NotInUse`), which is expected until a listener forwards to it.
+
+**Things to know:**
+
+- With little CPU load, the scaling policy can reduce the group toward 3. The next apply sets it back to 6, because `desired_capacity` is set in the file.
+- The lifecycle hooks do not protect instances from scale-in, despite the comments in the file. They pause launch or termination until the timeout, since nothing here completes them earlier. `initial_lifecycle_hook` only takes effect when the group is created.
+- The target group is attached twice: `target_group_arns` on the group and `aws_autoscaling_attachment`. The AWS provider docs say to use only one. Keep `target_group_arns` and remove the attachment resource, then check the plan and target health, as removing it may detach the group until the next apply.
+- A new launch template version does not replace running instances. Only instances launched afterwards use it.
 
 ## Past fix: missing public key in CI
 
@@ -173,12 +206,12 @@ GitHub > Actions > **Terraform Destroy** > Run workflow > type `DESTROY`. This d
 | `No certificate for domain ... found in this region`, on plan | Request or import a certificate for `balerica-aisecops.com` in `eu-west-1` and wait for status Issued |
 | Load balancer URL does not connect | No listeners are defined; see [Step 10](#step-10-blocks-deleted-from-the-original) |
 | HTTPS times out, after restoring the listener | Allow 443 in `app1-sg02-LB01` |
-| HTTP returns 503, after restoring the listener | The target group has no registered instances |
+| HTTP returns 503, after restoring the listener | No healthy targets; check target health ([Step 11](#step-11-auto-scaling-group)) and that user data started `httpd` |
 | `InvalidKeyPair.Duplicate` on apply | A `MyLinuxBox` key pair already exists in `eu-west-1`; import or rename |
 
 ## Open items
 
 - SSH (22) and RDP (3389) are open to `0.0.0.0/0` in `app1-sg01-servers`.
-- The NAT gateway, Elastic IP and load balancer cost money while they exist.
+- The NAT gateway, Elastic IP, load balancer and EC2 instances (3 to 15) cost money while they exist.
 - The workflows use `terraform_version: latest` with the old AWS 3.x provider, so a new Terraform release can change behavior. Consider pinning.
 - `mcp/ca.key`, `mcp/server.key` and `yaml/gcp-key.json` are tracked by git. If they are real credentials, rotate them.
