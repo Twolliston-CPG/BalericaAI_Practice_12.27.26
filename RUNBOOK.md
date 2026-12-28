@@ -41,6 +41,36 @@ Instances come from the auto scaling group (step 11), which uses the launch temp
 
 Last CI apply: `2cb9890` on 2026-12-28, successful, 1 added (HTTP listener), 1 changed (desired capacity 3 to 6). DNS name: `app1-load-balancer-221864024.eu-west-1.elb.amazonaws.com`.
 
+## Step 7 option: let Terraform create the key (`11-Key.tf`)
+
+For a future run, `class5/11-Key.tf` can replace `7-keypair.tf`, with no `ssh-keygen` and no `.pub` file. It only generates the key, so it also needs an `aws_key_pair` resource to register it with AWS.
+
+1. Copy `class5/11-Key.tf` to the repo root and remove `7-keypair.tf`.
+2. Add this to the copied `11-Key.tf`:
+
+   ```hcl
+   resource "aws_key_pair" "my_linux_box" {
+     key_name   = "MyLinuxBox"
+     public_key = tls_private_key.MyLinuxBox.public_key_openssh
+   }
+   ```
+
+   The name `my_linux_box` matches `8-launchtemplate.tf`, so that file does not change.
+3. Run `terraform init` (it downloads the `tls` provider), then deploy as usual.
+4. After the apply, save the private key from the repo root:
+
+   ```bash
+   mkdir -p ~/.ssh
+   terraform output -raw private_key > ~/.ssh/MyLinuxBox-tf
+   chmod 600 ~/.ssh/MyLinuxBox-tf
+   ```
+
+**Trade-off:** the private key is stored in the Terraform state in S3, and anyone who can read the state can get it. This is fine for a lab; for anything real, keep `7-keypair.tf`.
+
+**On a running stack:** switching replaces the key pair, and running instances keep the old key.
+
+This combination passed `terraform validate` on 2026-12-28; it has not been applied.
+
 ## Step 10: certificate blocks to delete
 
 `10-LoadBalancer.tf` started as [`class5/9-LoadBalancer.tf`](https://github.com/BalericaAI/tf_demo/blob/main/class5/9-LoadBalancer.tf). Without an issued certificate, delete exactly these two blocks from the original. Line numbers refer to the original file.
